@@ -1,0 +1,9 @@
+# Map speaking zone names to the real taplinkerId of each output.
+# A two-zone LinkTap device exposes one id per output, suffixed _1 / _2.
+# Run `ragnarok list` to discover your gatewayId and taplinkerIds.
+zones:
+  terrasse: "<taplinkerId>_1"
+  garten:   "<taplinkerId>_2"
+defaults:
+  minutes: 1
+  eco: false

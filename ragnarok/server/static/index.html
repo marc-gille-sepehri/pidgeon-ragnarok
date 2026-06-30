@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>RAGNARÖK</title>
+<style>
+  :root{
+    --bg:#000; --panel:#080a08; --line:#1c241c; --dim:#5a6b5a;
+    --fg:#c8e6c8; --accent:#39ff14; --amber:#ffb000; --alert:#ff2d2d;
+    --mono:"SF Mono",ui-monospace,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);
+    font-family:var(--mono);font-size:14px;letter-spacing:.04em;overflow:hidden}
+  body{display:flex;flex-direction:column;max-width:560px;margin:0 auto;
+    height:100dvh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+
+  header{display:flex;align-items:center;justify-content:space-between;
+    padding:12px 16px;border-bottom:1px solid var(--line)}
+  header .brand{font-weight:700;letter-spacing:.32em;color:var(--accent)}
+  header .conn{font-size:11px;color:var(--dim)}
+  header .conn.live{color:var(--accent)}
+  header .conn.dead{color:var(--alert)}
+
+  .feed{position:relative;background:#000;border-bottom:1px solid var(--line);
+    aspect-ratio:16/9;overflow:hidden}
+  .feed img{width:100%;height:100%;object-fit:cover;display:block;filter:contrast(1.05) saturate(.9)}
+  .feed .scan{position:absolute;inset:0;pointer-events:none;
+    background:repeating-linear-gradient(180deg,rgba(57,255,20,.04) 0 2px,transparent 2px 4px)}
+  .feed .hud{position:absolute;top:8px;left:10px;font-size:10px;color:var(--accent);
+    text-shadow:0 0 4px rgba(57,255,20,.5)}
+  .feed .rec{position:absolute;top:8px;right:10px;font-size:10px;color:var(--alert);
+    display:flex;align-items:center;gap:5px}
+  .feed .rec b{width:8px;height:8px;border-radius:50%;background:var(--alert);
+    animation:blink 1.4s steps(2,start) infinite}
+  @keyframes blink{50%{opacity:.15}}
+
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line);
+    border-bottom:1px solid var(--line)}
+  .cell{background:var(--panel);padding:12px 14px}
+  .cell .k{font-size:10px;color:var(--dim);text-transform:uppercase}
+  .cell .v{font-size:18px;margin-top:4px;color:var(--fg)}
+  .cell .v.on{color:var(--accent)} .cell .v.off{color:var(--dim)}
+  .cell .v.hot{color:var(--alert)}
+
+  .zones{display:flex;gap:1px;background:var(--line);border-bottom:1px solid var(--line)}
+  .zone{flex:1;background:var(--panel);padding:10px 12px;text-align:center;font-size:12px;color:var(--dim)}
+  .zone.live{color:#000;background:var(--accent);font-weight:700;
+    box-shadow:inset 0 0 0 1px var(--accent)}
+
+  .log{flex:1;overflow-y:auto;padding:8px 14px;font-size:12px;line-height:1.7}
+  .log div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .log .t{color:var(--dim)}
+  .log .water{color:var(--accent)} .log .stopw{color:var(--amber)}
+  .log .motion{color:var(--alert)} .log .sys{color:var(--dim)}
+
+  footer{padding:14px 16px;border-top:1px solid var(--line)}
+  button{width:100%;padding:18px;border:1px solid var(--accent);background:transparent;
+    color:var(--accent);font-family:var(--mono);font-size:16px;font-weight:700;
+    letter-spacing:.3em;text-transform:uppercase;cursor:pointer;transition:.12s}
+  button:active{transform:scale(.99)}
+  button.run{border-color:var(--alert);color:var(--alert)}
+  button:disabled{opacity:.3}
+  footer button + button{margin-top:10px}
+  button.ghost{border-color:var(--amber);color:var(--amber);padding:14px;font-size:14px}
+  button.ghost.live{background:var(--amber);color:#000}
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">RAGNARÖK</div>
+    <div class="conn dead" id="conn">◌ LINK</div>
+  </header>
+
+  <div class="feed">
+    <img id="video" alt="feed">
+    <div class="scan"></div>
+    <div class="hud" id="hud">CAM —</div>
+    <div class="rec"><b></b>LIVE</div>
+  </div>
+
+  <div class="grid">
+    <div class="cell"><div class="k">Patrol</div><div class="v off" id="patrolv">STANDBY</div></div>
+    <div class="cell"><div class="k">Motion</div><div class="v off" id="motionv">CLEAR</div></div>
+  </div>
+
+  <div class="zones" id="zones"></div>
+
+  <div class="log" id="log"></div>
+
+  <footer>
+    <button id="toggle" disabled>CONNECTING…</button>
+    <button id="burst" class="ghost" disabled>BURST BOTH</button>
+  </footer>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let running = false, bursting = false, zones = [], activeZone = null;
+
+function ts(){ const d=new Date(); return d.toTimeString().slice(0,8); }
+function log(cls, msg){
+  const el = document.createElement("div");
+  el.innerHTML = `<span class="t">${ts()}</span> <span class="${cls}">${msg}</span>`;
+  const box = $("log"); box.prepend(el);
+  while(box.childElementCount > 80) box.lastChild.remove();
+}
+function renderZones(){
+  $("zones").innerHTML = zones.map(z =>
+    `<div class="zone ${z===activeZone?'live':''}">${z.toUpperCase()}</div>`).join("") ||
+    `<div class="zone">NO ZONES</div>`;
+}
+function updateButtons(){
+  const linked = ws && ws.readyState === 1;
+  const t = $("toggle"), b = $("burst");
+  t.disabled = !linked || bursting;
+  t.textContent = running ? "STOP PATROL" : "START PATROL";
+  t.className = running ? "run" : "";
+  b.disabled = !linked || running || bursting;
+  b.className = "ghost" + (bursting ? " live" : "");
+  b.textContent = bursting ? "BURSTING…" : "BURST BOTH";
+}
+function setPatrol(on){
+  running = on;
+  $("patrolv").textContent = on ? "ACTIVE" : "STANDBY";
+  $("patrolv").className = "v " + (on ? "on" : "off");
+  updateButtons();
+}
+function setBursting(on){ bursting = on; updateButtons(); }
+function setMotion(any, ai){
+  const hits = Object.entries(ai||{}).filter(([_,v])=>v).map(([k])=>k.toUpperCase());
+  const label = any ? (hits.length ? hits.join(" ") : "MOTION") : "CLEAR";
+  $("motionv").textContent = label;
+  $("motionv").className = "v " + (any ? "hot" : "off");
+}
+
+let ws;
+function connect(){
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.onopen = () => { $("conn").textContent = "● LINK"; $("conn").className = "conn live"; updateButtons(); };
+  ws.onclose = () => {
+    $("conn").textContent = "◌ LINK"; $("conn").className = "conn dead";
+    updateButtons(); setTimeout(connect, 1500);
+  };
+  ws.onmessage = (e) => handle(JSON.parse(e.data));
+}
+function handle(m){
+  switch(m.type){
+    case "hello":
+      zones = m.zones||[]; activeZone = m.active_zone; renderZones();
+      bursting = !!m.bursting; setPatrol(!!m.running);
+      $("hud").textContent = m.camera_connected ? "CAM ONLINE" : "CAM —";
+      log("sys", "LINK ESTABLISHED");
+      break;
+    case "patrol":
+      setPatrol(m.state === "running");
+      log(m.state==="running"?"water":"stopw", `PATROL ${m.state.toUpperCase()}`);
+      if(m.state!=="running"){ activeZone=null; renderZones(); }
+      break;
+    case "valve":
+      if(m.state === "open"){
+        activeZone = m.zone; renderZones();
+        log("water", `▲ WATER ON · ${m.zone.toUpperCase()} · ${m.burst_s}s`);
+      } else {
+        activeZone = null; renderZones();
+        log("stopw", `▼ WATER OFF · ${m.zone.toUpperCase()}`);
+      }
+      break;
+    case "burst":
+      setBursting(m.state === "running");
+      log(m.state==="running"?"water":"stopw",
+          m.state==="running" ? "⚡ BURST · ALL TAPS" : "⚡ BURST DONE");
+      break;
+    case "motion":
+      setMotion(m.any, m.ai);
+      if(m.any){
+        const hits = Object.entries(m.ai||{}).filter(([_,v])=>v).map(([k])=>k.toUpperCase());
+        log("motion", `◎ MOTION${hits.length?" · "+hits.join(" "):""}`);
+      }
+      break;
+    case "camera":
+      $("hud").textContent = m.state==="connected" ? "CAM ONLINE" : "CAM FAULT";
+      log("sys", `CAMERA ${m.state.toUpperCase()}${m.detail?" · "+m.detail:""}`);
+      break;
+    case "error":
+      log("motion", `! ${m.detail}`);
+      break;
+  }
+}
+
+$("toggle").onclick = () => {
+  if(!ws || ws.readyState !== 1) return;
+  ws.send(JSON.stringify({cmd: running ? "stop" : "start"}));
+};
+$("burst").onclick = () => {
+  if(!ws || ws.readyState !== 1 || running || bursting) return;
+  ws.send(JSON.stringify({cmd: "burst"}));
+};
+
+// kick the video element; reload on error so it recovers after reconnects
+const vid = $("video");
+function loadVideo(){ vid.src = "/video?t=" + Date.now(); }
+vid.onerror = () => setTimeout(loadVideo, 2000);
+loadVideo();
+connect();
+</script>
+</body>
+</html>
