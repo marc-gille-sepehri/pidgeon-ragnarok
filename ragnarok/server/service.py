@@ -46,11 +46,13 @@ class CameraService:
         *,
         poll_s: float = 2.0,
         reconnect_s: float = 10.0,
+        on_motion: Callable[[], None] | None = None,
     ) -> None:
         self.camera = camera
         self.hub = hub
         self.poll_s = poll_s
         self.reconnect_s = reconnect_s
+        self.on_motion = on_motion
         self.connected = False
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
@@ -90,6 +92,8 @@ class CameraService:
                             "any": det.any(),
                         }
                     )
+                    if det.any() and self.on_motion is not None:
+                        self.on_motion()
                     await _interruptible_sleep(self._stop, self.poll_s)
             except asyncio.CancelledError:
                 raise
@@ -102,11 +106,14 @@ class CameraService:
 
 
 class PatrolService:
-    """The alternating watering loop, start/stop-able, broadcasting valve events.
+    """Motion-reactive watering loop, start/stop-able, broadcasting valve events.
 
-    Each cycle opens a zone for ``burst_s`` seconds (with a >=1-minute hardware
-    safety auto-off), closes it, then waits so activations start ``interval_min``
-    minutes apart. Motion/camera handling lives in :class:`CameraService`.
+    The unit of action is a *sequence*: fire tap 1 for ``burst_s`` seconds, then
+    tap 2 for ``burst_s`` seconds (each with a >=1-minute hardware safety auto-off).
+    While running, a sequence is triggered by **either** detected motion **or** the
+    ``interval_min``-minute timer, whichever comes first — so motion waters
+    immediately, and an idle yard still gets a sequence every ``interval_min``.
+    Detection is fed in via :meth:`notify_motion` (wired from :class:`CameraService`).
     """
 
     def __init__(
@@ -128,6 +135,11 @@ class PatrolService:
         self._task: asyncio.Task | None = None
         self._burst_task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        self._motion = asyncio.Event()
+
+    def notify_motion(self) -> None:
+        """Signal that motion was detected; triggers a sequence on the next wait."""
+        self._motion.set()
 
     def state(self) -> dict:
         return {
@@ -148,27 +160,41 @@ class PatrolService:
         await self.hub.broadcast({"type": "patrol", "state": "running"})
 
     async def burst_all(self) -> None:
-        """Ad-hoc one-shot: fire every zone once for ``burst_s``, back-to-back.
+        """Ad-hoc one-shot: fire the both-tap sequence once, now.
 
-        Ignored while the patrol loop or another burst is already running. Zones
-        are fired sequentially because the LinkTap cloud API rejects calls made
-        less than 15s apart, so two taps can't open at the same instant."""
+        Ignored while the patrol loop or another burst is already running."""
         if self.running or self.bursting or not self.zones:
             return
         self.bursting = True
         self._burst_task = asyncio.create_task(self._run_burst())
 
     async def _run_burst(self) -> None:
-        safety_minutes = max(1, math.ceil(self.burst_s / 60))
-        idle = asyncio.Event()  # never set -> bursts run their full duration
-        await self.hub.broadcast({"type": "burst", "state": "running"})
+        idle = asyncio.Event()  # never set -> the sequence runs to completion
         try:
-            for zone in self.zones:
-                await self._fire(zone, safety_minutes, idle)
+            await self._sequence(idle, trigger="manual")
         finally:
             self.bursting = False
             self._burst_task = None
-            await self.hub.broadcast({"type": "burst", "state": "done"})
+
+    async def _sequence(self, stop: asyncio.Event, *, trigger: str) -> None:
+        """Fire every zone once for ``burst_s``, back-to-back.
+
+        Zones fire sequentially because the LinkTap cloud API rejects calls made
+        less than 15s apart, so two taps can't open at the same instant.
+        ``trigger`` is one of "motion" / "scheduled" / "manual" / "start"."""
+        safety_minutes = max(1, math.ceil(self.burst_s / 60))
+        await self.hub.broadcast(
+            {"type": "sequence", "state": "running", "trigger": trigger}
+        )
+        try:
+            for zone in self.zones:
+                if stop.is_set():
+                    break
+                await self._fire(zone, safety_minutes, stop)
+        finally:
+            await self.hub.broadcast(
+                {"type": "sequence", "state": "done", "trigger": trigger}
+            )
 
     async def stop(self) -> None:
         if self._burst_task is not None:
@@ -184,21 +210,44 @@ class PatrolService:
             await asyncio.gather(self._task, return_exceptions=True)
 
     async def _run(self) -> None:
-        safety_minutes = max(1, math.ceil(self.burst_s / 60))
         period_s = self.interval_min * 60.0
-        idx = 0
+        trigger = "start"
         try:
             while not self._stop.is_set():
-                zone = self.zones[idx % len(self.zones)]
-                await self._fire(zone, safety_minutes, self._stop)
-                idx += 1
-                await _interruptible_sleep(self._stop, period_s - self.burst_s)
+                await self._sequence(self._stop, trigger=trigger)
+                if self._stop.is_set():
+                    break
+                trigger = await self._wait_next(period_s)
+                if trigger == "stop":
+                    break
         finally:
             if self.active_zone is not None:
                 await self._close(self.active_zone)
             self.running = False
             self._task = None
             await self.hub.broadcast({"type": "patrol", "state": "stopped"})
+
+    async def _wait_next(self, period_s: float) -> str:
+        """Wait until motion, the ``period_s`` timer, or stop — whichever is first.
+
+        Returns the trigger for the next sequence: "motion", "scheduled", or "stop"."""
+        self._motion.clear()
+        stop_wait = asyncio.create_task(self._stop.wait())
+        motion_wait = asyncio.create_task(self._motion.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {stop_wait, motion_wait},
+                timeout=max(0.0, period_s),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (stop_wait, motion_wait):
+                task.cancel()
+        if self._stop.is_set():
+            return "stop"
+        if motion_wait in done:
+            return "motion"
+        return "scheduled"
 
     async def _fire(self, zone: str, safety_minutes: int, stop: asyncio.Event) -> None:
         try:

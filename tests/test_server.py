@@ -106,16 +106,40 @@ def test_ws_burst_fires_all_zones_once():
             assert ws.receive_json()["type"] == "hello"
             ws.send_json({"cmd": "burst"})
 
-            assert _drain_until(ws, "burst")["state"] == "running"
+            seq = _drain_until(ws, "sequence")
+            assert seq["state"] == "running" and seq["trigger"] == "manual"
             # both zones should each open then close, in order
             opens = []
             for _ in range(200):
                 m = ws.receive_json()
                 if m.get("type") == "valve" and m["state"] == "open":
                     opens.append(m["zone"])
-                if m.get("type") == "burst" and m["state"] == "done":
+                if m.get("type") == "sequence" and m["state"] == "done":
                     break
             assert opens == ["rotating_sprinkler", "panning_sprinkler"]
+
+
+def test_motion_triggers_sequence_during_patrol():
+    from ragnarok.server.service import PatrolService
+    from ragnarok.server.hub import Hub
+    import asyncio
+
+    async def go():
+        valve = MockValve(zones=["a", "b"])
+        # long idle interval: only motion should trigger the next sequence quickly
+        svc = PatrolService(valve, Hub(), interval_min=999.0, burst_s=0.01)
+        await svc.start()
+        await asyncio.sleep(0.05)          # let the initial "start" sequence run
+        n_before = len(valve.calls)
+        svc.notify_motion()                # simulate a detection
+        await asyncio.sleep(0.1)           # sequence should fire promptly
+        n_after = len(valve.calls)
+        await svc.stop()
+        return n_before, n_after
+
+    before, after = asyncio.run(go())
+    # a full both-tap sequence = 4 valve ops (open/close x2) beyond the first
+    assert after - before >= 4
 
 
 def test_burst_ignored_while_patrol_running():

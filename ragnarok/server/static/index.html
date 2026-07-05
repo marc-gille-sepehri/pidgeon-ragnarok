@@ -139,12 +139,13 @@ function setMotion(any, ai){
 
 let ws;
 function connect(){
+  if(ws && (ws.readyState === 0 || ws.readyState === 1)) return;  // already up
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws`);
   ws.onopen = () => { $("conn").textContent = "● LINK"; $("conn").className = "conn live"; updateButtons(); };
   ws.onclose = () => {
     $("conn").textContent = "◌ LINK"; $("conn").className = "conn dead";
-    updateButtons(); setTimeout(connect, 1500);
+    updateButtons(); if(!document.hidden) setTimeout(connect, 1500);
   };
   ws.onmessage = (e) => handle(JSON.parse(e.data));
 }
@@ -170,10 +171,13 @@ function handle(m){
         log("stopw", `▼ WATER OFF · ${m.zone.toUpperCase()}`);
       }
       break;
-    case "burst":
-      setBursting(m.state === "running");
-      log(m.state==="running"?"water":"stopw",
-          m.state==="running" ? "⚡ BURST · ALL TAPS" : "⚡ BURST DONE");
+    case "sequence":
+      if(m.trigger === "manual") setBursting(m.state === "running");
+      if(m.state === "running"){
+        const label = {motion:"MOTION",scheduled:"SCHEDULED",manual:"MANUAL",start:"START"}[m.trigger] || (m.trigger||"").toUpperCase();
+        const cls = m.trigger === "motion" ? "motion" : "water";
+        log(cls, `⚡ SEQUENCE · ${label}`);
+      }
       break;
     case "motion":
       setMotion(m.any, m.ai);
@@ -203,8 +207,17 @@ $("burst").onclick = () => {
 
 // kick the video element; reload on error so it recovers after reconnects
 const vid = $("video");
-function loadVideo(){ vid.src = "/video?t=" + Date.now(); }
-vid.onerror = () => setTimeout(loadVideo, 2000);
+function loadVideo(){ vid.removeAttribute("src"); vid.src = "/video?t=" + Date.now(); }
+vid.onerror = () => { if(!document.hidden) setTimeout(loadVideo, 2000); };
+
+// Mobile browsers suspend the MJPEG <img> connection and often the WebSocket when
+// the tab is backgrounded/unfocused, and neither resumes on its own. Re-arm both
+// when the page comes back to the foreground.
+function wake(){ if(document.hidden) return; loadVideo(); connect(); }
+document.addEventListener("visibilitychange", wake);
+window.addEventListener("focus", wake);
+window.addEventListener("pageshow", wake);
+
 loadVideo();
 connect();
 </script>

@@ -30,9 +30,12 @@ def create_app(
     video_fps: float = 2.0,
 ) -> FastAPI:
     hub = Hub()
-    cam_svc = CameraService(camera, hub, poll_s=motion_poll_s)
     patrol = PatrolService(
         controller, hub, interval_min=interval_min, burst_s=burst_s
+    )
+    # Detected motion triggers a watering sequence (only acts while patrol runs).
+    cam_svc = CameraService(
+        camera, hub, poll_s=motion_poll_s, on_motion=patrol.notify_motion
     )
 
     @asynccontextmanager

@@ -144,12 +144,29 @@ What's exposed:
 | `WS /ws` | pushes `hello` / `patrol` / `valve` / `motion` / `camera` / `error` events; accepts `{"cmd":"start"}` / `{"cmd":"stop"}` |
 | `GET /api/state`, `POST /api/patrol/{start,stop}` | REST equivalents |
 
-Architecture: a `CameraService` polls the camera continuously (every
-`--motion-poll` seconds, default 2s) and broadcasts motion + serves video frames,
-independent of patrol; a `PatrolService` owns the start/stoppable watering loop. Both
-push through a `Hub` that fans events out to every connected WebSocket. Logs are routed
-to stdout (single stream) so `serve > log 2>&1` stays clean. The video pane shows a
-shipped `nosignal.jpg` placeholder when running against the mock camera.
+### Patrol logic (server)
+
+While patrol is running, the unit of action is a **sequence**: tap 1 for `--burst`
+seconds, then tap 2 for `--burst` seconds (fired back-to-back — the LinkTap cloud API
+won't open two taps within 15s of each other). A sequence is triggered by **either**:
+
+- **motion** — any detected motion/AI fires a sequence immediately, or
+- **the timer** — an idle yard still gets a sequence every `--interval` minutes (default 5).
+
+After each sequence it waits for whichever comes first. Every sequence is tagged with
+its trigger (`motion` / `scheduled` / `manual` / `start`) in the event log. The
+**BURST BOTH** button runs the same sequence on demand (`manual`).
+
+Architecture: a `CameraService` polls the camera continuously (every `--motion-poll`
+seconds, default 2s), broadcasts motion, serves video frames, and calls
+`PatrolService.notify_motion()`; the `PatrolService` owns the start/stoppable loop and
+decides when to water. Both push through a `Hub` that fans events out to every
+connected WebSocket. Logs are routed to stdout (single stream) so `serve > log 2>&1`
+stays clean. The video pane shows a shipped `nosignal.jpg` placeholder when running
+against the mock camera.
+
+> The terminal `ragnarok patrol` / `sequence` commands keep their original simple
+> timed-alternation behavior; the motion-reactive logic lives in the server.
 
 Clean errors are reported for: missing config, unknown zone, HTTP failure,
 `result != "ok"`, and rate-limit violations.
